@@ -106,8 +106,16 @@ def call_llm(model, messages, tries=6):
 
 def cited_ids(answer):
     """Chunk ids the answer cites. gpt-oss uses both [id] and 【id】 brackets."""
-    ids = re.findall(r"[\[【]\s*([a-z0-9_]+_c\d{3})\s*[\]】]", answer)
+    # also catches broken ones like [c022] (no document name), which then count as invalid
+    ids = re.findall(r"[\[【]\s*((?:[a-z0-9_]+_)?c\d{3})\s*[\]】]", answer)
     return list(dict.fromkeys(ids))      # unique, keep order
+
+
+def is_refusal(answer):
+    """True only if the WHOLE answer is the refusal, not a partial answer that
+    says "I don't know ... <one part>" (that was a bug found in the hand check, q15)."""
+    a = answer.lower().replace("’", "'").strip().strip("*").strip()
+    return a.startswith(REFUSAL) and len(a) <= len(REFUSAL) + 5
 
 
 def parse_json(text):
@@ -207,7 +215,7 @@ def scores(q, gen, verdict):
         "hallucination": 1.0 if supported < len(claims) else 0.0,
         "correctness": {"correct": 1.0, "partially_correct": 0.5}.get(verdict.get("correctness"), 0.0),
         "behavior_ok": 1.0 if verdict.get("behavior_ok") else 0.0,
-        "refused": 1.0 if REFUSAL in gen["answer"].lower().replace("’", "'") else 0.0,
+        "refused": 1.0 if is_refusal(gen["answer"]) else 0.0,
         "citation_valid": (sum(1 for c in cites if c in retrieved) / len(cites)) if cites else None,
         "cited": cites,
     }
@@ -241,6 +249,14 @@ def report():
     if not rows:
         print("No judged results yet.")
         return
+    # recompute the rule-based columns, so fixes to these rules apply to old results too
+    gens = {g["id"]: g for g in read_jsonl(GEN_FILE)}
+    for r in rows:
+        r["refused"] = 1.0 if is_refusal(r["answer"]) else 0.0
+        if r["id"] in gens:
+            retrieved = {c["chunk_id"] for c in gens[r["id"]]["chunks"]}
+            cites = cited_ids(r["answer"])
+            r["citation_valid"] = sum(c in retrieved for c in cites) / len(cites) if cites else None
     cols = ["context_relevance", "faithfulness", "hallucination", "correctness",
             "behavior_ok", "refused", "citation_valid"]
     short = ["CtxRel", "Faith", "Halluc", "Correct", "Behav", "Refused", "CiteOK"]
